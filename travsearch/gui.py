@@ -16,11 +16,14 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -35,8 +38,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .archives import SKIP_ALL, ZIP_MEMBER_SEP, iter_matching_member_names
 from .models import SearchArgs, SearchMode
-from .search import build_filename_cmd, run_search
+from .search import build_filename_cmd, enumerate_zip_files, run_search
 from .styles import render_style
 
 SETTINGS_ORG = "travsearch"
@@ -50,6 +54,48 @@ _FILEPATH_ROLE = Qt.UserRole + 1
 _LINENUM_ROLE = Qt.UserRole + 2
 _CONTENT_ROLE = Qt.UserRole + 3
 _STACKED_ROLE = Qt.UserRole + 4
+
+
+def _disk_path(filepath: str) -> str:
+    """Map a result label to a real path: 'archive.zip::member' -> 'archive.zip'."""
+    if ZIP_MEMBER_SEP in filepath and not Path(filepath).exists():
+        return filepath.split(ZIP_MEMBER_SEP, 1)[0]
+    return filepath
+
+
+class ZipPasswordDialog(QDialog):
+    """Asks for a zip password; offers to skip this archive or all remaining locked archives."""
+
+    def __init__(self, parent: QWidget, zip_path: str, previous_failed: bool):
+        super().__init__(parent)
+        self.setWindowTitle("Password required")
+        self.skip_all = False
+        layout = QVBoxLayout(self)
+        intro = (
+            "None of the remembered passwords unlock this zip file:"
+            if previous_failed
+            else "This zip file is password protected:"
+        )
+        layout.addWidget(QLabel(intro))
+        path_label = QLabel(zip_path)
+        path_label.setWordWrap(True)
+        path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(path_label)
+        self.password_edit = QLineEdit()
+        self.password_edit.setEchoMode(QLineEdit.Password)
+        self.password_edit.setPlaceholderText("password")
+        layout.addWidget(self.password_edit)
+        buttons = QDialogButtonBox()
+        buttons.addButton(QDialogButtonBox.Ok)
+        skip_btn = buttons.addButton("Skip this zip", QDialogButtonBox.RejectRole)
+        skip_all_btn = buttons.addButton("Skip all locked zips", QDialogButtonBox.RejectRole)
+        skip_all_btn.clicked.connect(lambda: setattr(self, "skip_all", True))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        skip_btn.setAutoDefault(False)
+        skip_all_btn.setAutoDefault(False)
+        layout.addWidget(buttons)
+        self.setMinimumWidth(480)
 
 
 class ResultDelegate(QStyledItemDelegate):
@@ -116,10 +162,17 @@ class ResultList(QListWidget):
             return
         filepath = item.data(_FILEPATH_ROLE)
         linenum = item.data(_LINENUM_ROLE)
-        if filepath and Path(filepath).exists():
+        if filepath and Path(_disk_path(filepath)).exists():
             self._open_file(filepath, linenum)
 
     def _open_file(self, filepath: str, linenum: int | None) -> None:
+        if _disk_path(filepath) != filepath:
+            # Member of a zip archive: open the archive itself with the desktop default handler
+            filepath, linenum = _disk_path(filepath), None
+            xdg = shutil.which("xdg-open")
+            if xdg:
+                subprocess.Popen([xdg, filepath])
+                return
         code = shutil.which("code")
         if code:
             if linenum:
@@ -132,7 +185,7 @@ class ResultList(QListWidget):
             subprocess.Popen([xdg, filepath])
 
     def _open_folder(self, filepath: str) -> None:
-        folder = str(Path(filepath).parent)
+        folder = str(Path(_disk_path(filepath)).parent)
         xdg = shutil.which("xdg-open")
         if xdg:
             subprocess.Popen([xdg, folder])
@@ -145,12 +198,14 @@ class ResultList(QListWidget):
         item = self.itemAt(event.pos())
         filepath = item.data(_FILEPATH_ROLE) if item else ""
         linenum = item.data(_LINENUM_ROLE) if item else None
-        has_valid_file = bool(filepath and Path(filepath).exists())
+        has_valid_file = bool(filepath and Path(_disk_path(filepath)).exists())
 
         menu = QMenu(self)
         open_action = folder_action = copy_action = None
         if has_valid_file:
-            if linenum:
+            if _disk_path(filepath) != filepath:
+                open_action = menu.addAction("Open zip archive")
+            elif linenum:
                 open_action = menu.addAction(f"Open file at line {linenum}")
             else:
                 open_action = menu.addAction("Open file")
@@ -196,11 +251,29 @@ class SearchWorker(QObject):
     progress = Signal(int, int, str)  # file_num, total, path
     match = Signal(str, str)  # filepath, display_line
     finished = Signal(int, int)  # matched_files, total_files
+    password_needed = Signal(str, bool)  # zip_path, previous_passwords_failed
 
-    def __init__(self, args: SearchArgs):
+    def __init__(self, args: SearchArgs, zip_passwords: list[str]):
         super().__init__()
         self._args = args
+        self._zip_passwords = zip_passwords
         self._stop = threading.Event()
+        self._password_ready = threading.Event()
+        self._password_reply: object = None
+
+    def provide_password(self, reply: object) -> None:
+        """Called from the GUI thread with a password str, None (skip) or SKIP_ALL."""
+        self._password_reply = reply
+        self._password_ready.set()
+
+    def _ask_password(self, zip_path: str, failed: bool) -> object:
+        """Called from a search thread; blocks until the GUI answers or the search is stopped."""
+        self._password_ready.clear()
+        self.password_needed.emit(zip_path, failed)
+        while not self._password_ready.wait(0.1):
+            if self._stop.is_set():
+                return SKIP_ALL
+        return self._password_reply
 
     def run(self):
         def on_progress(n, total, path):
@@ -223,6 +296,8 @@ class SearchWorker(QObject):
             on_done,
             self._stop,
             num_workers=16,
+            zip_passwords=self._zip_passwords,
+            ask_zip_password=self._ask_password,
         )
 
     def stop(self):
@@ -236,27 +311,34 @@ class FdWorker(QObject):
     error = Signal(str)
     finished = Signal(int, int)
 
-    def __init__(self, cmd: list[str]):
+    def __init__(self, cmd: list[str], args: SearchArgs):
         super().__init__()
         self.cmd = cmd
-        self._running = True
+        self._args = args
+        self._stop = threading.Event()
 
     def run(self):
         try:
             proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             for line in proc.stdout:
-                if not self._running:
+                if self._stop.is_set():
                     proc.terminate()
                     break
                 self.output.emit(line.rstrip())
             proc.wait()
-            self.finished.emit(0, 0)
-        except OSError as e:
+            if self._args.search_zip and not self._stop.is_set():
+                self._search_zip_member_names()
+        except (OSError, FileNotFoundError) as e:
             self.error.emit(str(e))
-            self.finished.emit(0, 0)
+        self.finished.emit(0, 0)
+
+    def _search_zip_member_names(self) -> None:
+        zips = enumerate_zip_files(self._args, self.error.emit, self._stop)
+        for label in iter_matching_member_names(zips, self._args, self.error.emit, self._stop):
+            self.output.emit(label)
 
     def stop(self):
-        self._running = False
+        self._stop.set()
 
 
 class SearchWindow(QMainWindow):
@@ -269,6 +351,7 @@ class SearchWindow(QMainWindow):
         self._worker = None
         self._thread = None
         self._seen_files: set[str] = set()
+        self._zip_passwords: list[str] = []  # in-memory only; never written to settings
         self._search_start_time: float = 0.0
         self._last_progress_time: float = 0.0
         self._match_buffer: list[tuple[str, str]] = []
@@ -439,10 +522,16 @@ class SearchWindow(QMainWindow):
         self.recursive_chk = QCheckBox("recursive")
         self.office_chk = QCheckBox("office docs")
         self.pdf_chk = QCheckBox("PDFs")
+        self.zip_chk = QCheckBox("zip files")
+        self.zip_chk.setToolTip(
+            "Also search inside .zip archives (other options apply to the files within).\n"
+            "You will be asked for a password if a locked zip is found."
+        )
         self.recursive_chk.setChecked(True)
         self.office_chk.setChecked(True)
         self.pdf_chk.setChecked(True)
-        for chk in (self.recursive_chk, self.office_chk, self.pdf_chk):
+        self.zip_chk.setChecked(False)
+        for chk in (self.recursive_chk, self.office_chk, self.pdf_chk, self.zip_chk):
             opts_row.addWidget(chk)
         opts_row.addSpacing(16)
         self.content_radio = QRadioButton("show filenames && match text")
@@ -538,6 +627,7 @@ class SearchWindow(QMainWindow):
             self.recursive_chk,
             self.office_chk,
             self.pdf_chk,
+            self.zip_chk,
             self.filenames_radio,
             self.content_radio,
             self.stacked_chk,
@@ -576,6 +666,7 @@ class SearchWindow(QMainWindow):
         self.recursive_chk.setChecked(s.value("recursive", True, type=bool))
         self.office_chk.setChecked(s.value("search_office", True, type=bool))
         self.pdf_chk.setChecked(s.value("search_pdf", True, type=bool))
+        self.zip_chk.setChecked(s.value("search_zip", False, type=bool))
         if s.value("filenames_only", False, type=bool):
             self.filenames_radio.setChecked(True)
         else:
@@ -612,6 +703,7 @@ class SearchWindow(QMainWindow):
         s.setValue("recursive", self.recursive_chk.isChecked())
         s.setValue("search_office", self.office_chk.isChecked())
         s.setValue("search_pdf", self.pdf_chk.isChecked())
+        s.setValue("search_zip", self.zip_chk.isChecked())
         s.setValue("filenames_only", self.filenames_radio.isChecked())
         s.setValue("stacked", self.stacked_chk.isChecked())
         s.setValue("window_geometry", self.saveGeometry())
@@ -658,6 +750,7 @@ class SearchWindow(QMainWindow):
             recursive=self.recursive_chk.isChecked(),
             search_office=self.office_chk.isChecked(),
             search_pdf=self.pdf_chk.isChecked(),
+            search_zip=self.zip_chk.isChecked(),
             filenames_only=self.filenames_radio.isChecked(),
         )
 
@@ -666,7 +759,8 @@ class SearchWindow(QMainWindow):
         if args.search_mode == SearchMode.filename:
             try:
                 cmd = build_filename_cmd(args)
-                self.cmd_label.setText("$ " + " ".join(cmd))
+                zip_note = "   [+ names inside .zip files]" if args.search_zip else ""
+                self.cmd_label.setText("$ " + " ".join(cmd) + zip_note)
             except (FileNotFoundError, ValueError):
                 self.cmd_label.setText("")
         else:
@@ -677,6 +771,7 @@ class SearchWindow(QMainWindow):
             self.cmd_label.setText(
                 f"$ {fd} --type f{include_part}{exclude_part} {args.location} | "
                 f"{rg} {'--fixed-strings ' if args.plaintext else ''}[pattern] <file>"
+                + ("   [+ files inside .zip archives]" if args.search_zip else "")
             )
 
     def _clean_location_uri(self, text: str):
@@ -713,6 +808,7 @@ class SearchWindow(QMainWindow):
         self.recursive_chk.setChecked(True)
         self.office_chk.setChecked(False)
         self.pdf_chk.setChecked(False)
+        self.zip_chk.setChecked(False)
         self.filenames_radio.setChecked(True)
         self.stacked_chk.setChecked(False)
 
@@ -757,7 +853,7 @@ class SearchWindow(QMainWindow):
             self._flush_timer.start()
 
             self._thread = QThread()
-            self._worker = FdWorker(cmd)
+            self._worker = FdWorker(cmd, args)
             self._worker.moveToThread(self._thread)
             self._thread.started.connect(self._worker.run)
             self._worker.output.connect(self._append_output)
@@ -782,9 +878,11 @@ class SearchWindow(QMainWindow):
         self._flush_timer.start()
 
         self._thread = QThread()
-        self._worker = SearchWorker(args)
+        self._worker = SearchWorker(args, self._zip_passwords)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
+        # Queued to this (GUI) thread so the dialog runs here while the search thread waits
+        self._worker.password_needed.connect(self._on_password_needed, Qt.QueuedConnection)
         self._worker.progress.connect(self._on_progress)
         self._worker.match.connect(self._on_match)
         self._worker.finished.connect(self._on_finished)
@@ -810,6 +908,18 @@ class SearchWindow(QMainWindow):
         self.progress_bar.setValue(n)
         short = path if len(path) <= 80 else "…" + path[-79:]
         self.progress_label.setText(f"[{n}/{total}]  {short}")
+
+    def _on_password_needed(self, zip_path: str, previous_failed: bool):
+        worker = self.sender()
+        dlg = ZipPasswordDialog(self, zip_path, previous_failed)
+        if dlg.exec() == QDialog.Accepted and dlg.password_edit.text():
+            reply: object = dlg.password_edit.text()
+        elif dlg.skip_all:
+            reply = SKIP_ALL
+        else:
+            reply = None
+        if isinstance(worker, SearchWorker):
+            worker.provide_password(reply)
 
     def _on_match(self, fp: str, line: str):
         self._match_buffer.append((fp, line))

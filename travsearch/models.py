@@ -22,4 +22,5 @@ class SearchArgs:
     recursive: bool = True
     search_office: bool = True
     search_pdf: bool = True
+    search_zip: bool = False
     filenames_only: bool = False

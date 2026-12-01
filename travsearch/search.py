@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 
+from .archives import PasswordPrompt, ZipPasswordCache, search_zip
 from .extractors import (
     BINARY_SUFFIXES,
     OFFICE_SUFFIXES,
@@ -210,7 +211,32 @@ def enumerate_files(
         cmd += ["--exclude", f"*{suffix}"]
 
     cmd.append(args.location)
+    return _collect_fd_paths(cmd, on_error, stop_event)
 
+
+def enumerate_zip_files(
+    args: SearchArgs,
+    on_error: Callable[[str], None] | None = None,
+    stop_event: threading.Event | None = None,
+) -> list[Path]:
+    """Use fd to list .zip archives under the location (include patterns apply to members, not archives)."""
+    fd = shutil.which("fd") or shutil.which("fdfind")
+    if fd is None:
+        raise FileNotFoundError("'fd'/'fdfind' not found.\n  Install: sudo apt install fd-find")
+    cmd = [fd, "--type", "f", "--no-ignore", "--hidden", "--extension", "zip"]
+    if not args.recursive:
+        cmd += ["--max-depth", "1"]
+    for pattern in (p.strip() for p in args.exclude.split(",") if p.strip()):
+        cmd += ["--exclude", pattern]
+    cmd += [".", args.location]
+    return _collect_fd_paths(cmd, on_error, stop_event)
+
+
+def _collect_fd_paths(
+    cmd: list[str],
+    on_error: Callable[[str], None] | None,
+    stop_event: threading.Event | None,
+) -> list[Path]:
     # Use Popen to allow interruption via stop_event
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     paths: list[Path] = []
@@ -333,11 +359,16 @@ def run_search(
     on_done: Callable[[int, int], None],
     stop_event: threading.Event,
     num_workers: int = 8,
+    zip_passwords: list[str] | None = None,
+    ask_zip_password: PasswordPrompt | None = None,
 ) -> None:
     """
-    Two-phase content search:
+    Multi-phase content search:
       Phase 1 — single rg invocation for text files (fast).
       Phase 2 — thread-pool extraction + rg for office/PDF files.
+      Phase 3 — (optional) members of .zip archives, filtered by the same options.
+    `zip_passwords` is a caller-owned cache of known zip passwords (updated in place);
+    `ask_zip_password` is called (from a worker thread) when none of them unlock a zip.
     All callbacks are invoked from worker threads — callers must be thread-safe.
     """
     # Phase 1: single rg for text files
@@ -375,7 +406,64 @@ def run_search(
                 extractable, args, on_progress, on_match, on_error, stop_event, num_workers
             )
 
-    on_done(rg_matched + ext_matched, rg_total + ext_total)
+    zip_matched = 0
+    zip_total = 0
+    if args.search_zip and not stop_event.is_set():
+        on_progress(0, 0, "scanning zip files…")
+        try:
+            zips = enumerate_zip_files(args, on_error, stop_event)
+        except FileNotFoundError as e:
+            on_error(f"ERROR: {e}")
+            zips = []
+        if zips and not stop_event.is_set():
+            cache = ZipPasswordCache(zip_passwords if zip_passwords is not None else [], ask_zip_password)
+            zip_matched, zip_total = _run_zip_phase(
+                zips, args, cache, on_progress, on_match, on_error, stop_event, num_workers
+            )
+
+    on_done(rg_matched + ext_matched + zip_matched, rg_total + ext_total + zip_total)
+
+
+def _run_zip_phase(
+    zips: list[Path],
+    args: SearchArgs,
+    cache: ZipPasswordCache,
+    on_progress: Callable[[int, int, str], None],
+    on_match: Callable[[str, str, str], None],
+    on_error: Callable[[str], None],
+    stop_event: threading.Event,
+    num_workers: int,
+) -> tuple[int, int]:
+    """Search zip archives in a thread pool. Returns (matched_members, searched_members)."""
+    total = len(zips)
+    counts_lock = threading.Lock()
+    counts = [0, 0]
+    done = [0]
+
+    def worker(path: Path) -> None:
+        if stop_event.is_set():
+            return
+        matched, searched = search_zip(path, args, cache, on_match, on_error, stop_event)
+        with counts_lock:
+            counts[0] += matched
+            counts[1] += searched
+            done[0] += 1
+            n = done[0]
+        on_progress(n, total, str(path))
+
+    pool = ThreadPoolExecutor(max_workers=num_workers)
+    try:
+        futs = [pool.submit(worker, p) for p in zips]
+        for fut in as_completed(futs):
+            if stop_event.is_set():
+                break
+            try:
+                fut.result()
+            except (OSError, RuntimeError) as e:
+                on_error(str(e))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return counts[0], counts[1]
 
 
 def build_filename_cmd(args: SearchArgs) -> list[str]:

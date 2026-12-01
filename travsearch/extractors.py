@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: TravSearch | Copyright (c) 2026 Travis L. Seymour, PhD <nogard@ucsc.edu>
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import io
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import zipfile
 
 # Office formats that are zip-based; map suffix -> xml path inside the zip
@@ -90,11 +92,11 @@ BINARY_SUFFIXES = {
 _TAG_RE = re.compile(r"<[^>]+>")
 
 
-def extract_office_text(path: Path) -> str | None:
-    """Extract plain text from a zip-based office document."""
+def extract_office_text(path: Path, data: bytes | None = None) -> str | None:
+    """Extract plain text from a zip-based office document (from disk, or from `data` if given)."""
     suffix = path.suffix.lower()
     try:
-        with zipfile.ZipFile(path) as zf:
+        with zipfile.ZipFile(io.BytesIO(data) if data is not None else path) as zf:
             names = zf.namelist()
             if suffix == ".pptx":
                 xml_names = sorted(n for n in names if re.match(r"ppt/slides/slide\d+\.xml", n))
@@ -133,3 +135,18 @@ def extract_pdf_text(path: Path) -> str | None:
         return result.stdout if result.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         return None
+
+
+def extract_pdf_text_from_bytes(data: bytes) -> str | None:
+    """Extract plain text from in-memory PDF bytes (via a temporary file)."""
+    tf_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+            tf.write(data)
+            tf_path = Path(tf.name)
+        return extract_pdf_text(tf_path)
+    except OSError:
+        return None
+    finally:
+        if tf_path:
+            tf_path.unlink(missing_ok=True)

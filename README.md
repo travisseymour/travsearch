@@ -12,6 +12,7 @@ A GUI application for searching filenames or file content using `fd` and `rg` (r
 - **Filename search**: Find files by name using fd
 - **Office document support**: Search inside `.docx`, `.odt`, `.xlsx`, `.ods`, `.pptx` files
 - **PDF support**: Search inside PDF files (requires `pdftotext`)
+- **Zip archive support** (optional, off by default): Search inside `.zip` files, applying the same filters to the files within. Password-protected zips (ZipCrypto and AES) prompt for a password; passwords are remembered for the session and tried automatically on later zips
 - **Glob filtering**: Filter files by pattern (e.g., `*.docx`)
 - **Regex support**: Toggle between plain text and regex matching
 - **Settings persistence**: Remembers your last search settings and window position
