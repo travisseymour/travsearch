@@ -10,8 +10,8 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QObject, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QIcon, QScreen
+from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QIcon, QScreen
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -45,6 +45,33 @@ from .styles import render_style
 
 SETTINGS_ORG = "travsearch"
 SETTINGS_APP = "travsearch"
+
+
+class LocationDropFilter(QObject):
+    """Event filter that replaces text on drop instead of inserting."""
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.DragEnter:
+            drag_event: QDragEnterEvent = event
+            if drag_event.mimeData().hasUrls() or drag_event.mimeData().hasText():
+                drag_event.acceptProposedAction()
+                return True
+        elif event.type() == QEvent.Drop:
+            drop_event: QDropEvent = event
+            mime = drop_event.mimeData()
+            path = ""
+            if mime.hasUrls():
+                urls = mime.urls()
+                if urls:
+                    path = urls[0].toLocalFile()
+            elif mime.hasText():
+                url = QUrl(mime.text())
+                path = url.toLocalFile() if url.isLocalFile() else mime.text()
+            if path:
+                obj.setText(path)
+                drop_event.acceptProposedAction()
+                return True
+        return super().eventFilter(obj, event)
 
 # Regex to parse rg output: filepath:linenum:content or just filepath
 _RG_LINE_RE = re.compile(r"^(.+?):(\d+):")
@@ -447,6 +474,9 @@ class SearchWindow(QMainWindow):
         self.location_edit = QComboBox()
         self.location_edit.setEditable(True)
         self.location_edit.setInsertPolicy(QComboBox.NoInsert)
+        # Replace text on drop instead of inserting
+        self._location_drop_filter = LocationDropFilter(self)
+        self.location_edit.lineEdit().installEventFilter(self._location_drop_filter)
         loc_row.addWidget(self.location_edit)
         browse_btn = QPushButton("browse")
         browse_btn.setObjectName("browse-btn")
