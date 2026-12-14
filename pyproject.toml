@@ -1,11 +1,11 @@
 [project]
 name = "travsearch"
-version = "2026.12.14.2"
+version = "2026.12.14.3"
 description = "GUI to Search filenames or file content using fd and rg utilities."
 readme = "README.md"
 authors = [{name = "Travis L. Seymour, PhD", email = "nogard@ucsc.edu"}]
 requires-python = ">=3.12,<3.16"
-license = "MIT"
+license = "GPL-3.0-or-later"
 dependencies = [
     "PySide6-Essentials>=6.6",
     "jinja2>=3.1",
